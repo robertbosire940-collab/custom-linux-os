@@ -1,0 +1,100 @@
+name: Build Custom Linux OS
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bc bison flex libssl-dev libelf-dev \
+            libncurses-dev qemu-system-x86 cpio wget xz-utils tar bzip2
+
+      - name: Download Linux kernel source
+        run: |
+          KERNEL_VERSION=6.12.123
+          wget -q https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${KERNEL_VERSION}.tar.xz
+          tar -xf linux-${KERNEL_VERSION}.tar.xz
+          mv linux-${KERNEL_VERSION} linux
+
+      - name: Download and build BusyBox
+        run: |
+          BUSYBOX_VERSION=1.36.1
+          wget -q https://busybox.net/downloads/busybox-${BUSYBOX_VERSION}.tar.bz2
+          tar -xf busybox-${BUSYBOX_VERSION}.tar.bz2
+          cd busybox-${BUSYBOX_VERSION}
+          make defconfig
+          sed -i 's/# CONFIG_STATIC is not set/CONFIG_STATIC=y/' .config
+          make -j$(nproc)
+          rm -rf ../initramfs
+          mkdir -p ../initramfs
+          make CONFIG_PREFIX=../initramfs install
+
+      - name: Prepare initramfs
+        run: |
+          cat > initramfs/init <<'EOF'
+          #!/bin/sh
+          mount -t proc proc /proc
+          mount -t sysfs sysfs /sys
+          mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+          echo ""
+          echo "========================================"
+          echo "  Custom Linux OS booted successfully!"
+          echo "  Kernel: $(uname -r)"
+          echo "========================================"
+          echo ""
+          exec /bin/sh
+          EOF
+          chmod +x initramfs/init
+          ls -la initramfs/bin | head
+
+      - name: Configure kernel
+        run: |
+          cd linux
+          make x86_64_defconfig
+          ./scripts/config --set-str LOCALVERSION "-custom"
+          ./scripts/config --disable DEBUG_INFO
+          ./scripts/config --disable MODULES
+          ./scripts/config --set-str INITRAMFS_SOURCE "$(pwd)/../initramfs"
+          make olddefconfig
+
+      - name: Build kernel
+        run: |
+          cd linux
+          make -j$(nproc) bzImage
+          cp arch/x86/boot/bzImage ../bzImage
+
+      - name: Smoke test in QEMU
+        run: |
+          set +e
+          timeout 60 qemu-system-x86_64 \
+            -kernel bzImage \
+            -append "console=ttyS0" \
+            -nographic -no-reboot \
+            -m 256M > qemu.log 2>&1
+          echo "----- QEMU log tail -----"
+          tail -30 qemu.log
+          if grep -q "Custom Linux OS booted successfully" qemu.log; then
+            echo "SMOKE TEST PASSED"
+          else
+            echo "SMOKE TEST: marker not found (check log)"
+            exit 1
+          fi
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: custom-linux-os
+          path: |
+            bzImage
+            qemu.log
+          retention-days: 7

@@ -1,0 +1,7 @@
+linux/
+busybox-*/
+initramfs/
+bzImage
+qemu.log
+*.tar.xz
+*.tar.bz2
